@@ -163,9 +163,26 @@ class TerminalProfileStore(file: File) {
      * 已存在的条目一概不动，用户改过的名字与创建时间都保留。
      */
     fun reconcile(settings: TerminalProfileSettings, filesDir: File): TerminalProfileSettings {
+        val known = knownRootfs(filesDir).associateBy { it.id }
         val exists = settings.profiles.map { it.id }.toSet()
-        val added = knownRootfs(filesDir)
-            .filter { it.installed && it.id !in exists }
+
+        // ① 已有条目：只把 installed 与磁盘现状对齐。
+        //    must not 改 name / rootfsPath / createdAtMillis —— 用户可能手工改过。
+        var statusChanged = false
+        val refreshed = settings.profiles.map { profile ->
+            val actual = known[profile.id]?.installed ?: profile.installed
+            if (actual == profile.installed) {
+                profile
+            } else {
+                statusChanged = true
+                profile.copy(installed = actual)
+            }
+        }
+
+        // ② 缺失条目：已安装的补进来；未安装的候选也补进来，
+        //    这样「离线资源」页才能在同一个列表里排出下载入口。
+        val added = known.values
+            .filter { it.id !in exists }
             .map { entry ->
                 TerminalProfile(
                     id = entry.id,
@@ -176,18 +193,22 @@ class TerminalProfileStore(file: File) {
                     createdAtMillis = System.currentTimeMillis(),
                 )
             }
-        if (added.isEmpty()) return settings
+
+        if (!statusChanged && added.isEmpty()) return settings
+
         // 默认仍然有效就不抢；默认失效（条目已被删）时优先落到 Alpine。
-        val defaultStillValid = settings.profiles.any { it.id == settings.defaultProfileId }
+        val defaultStillValid = refreshed.any { it.id == settings.defaultProfileId }
         val newDefault = if (defaultStillValid) {
             settings.defaultProfileId
         } else {
-            added.firstOrNull { it.id == AlpineRuntime.PROFILE_ID }?.id ?: added.first().id
+            refreshed.firstOrNull { it.id == AlpineRuntime.PROFILE_ID && it.installed }?.id
+                ?: added.firstOrNull { it.id == AlpineRuntime.PROFILE_ID }?.id
+                ?: refreshed.first().id
         }
         return settings.copy(
             revision = settings.revision + 1,
             defaultProfileId = newDefault,
-            profiles = settings.profiles + added,
+            profiles = refreshed + added,
         )
     }
 
