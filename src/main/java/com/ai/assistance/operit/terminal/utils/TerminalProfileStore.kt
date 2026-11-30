@@ -37,6 +37,16 @@ class TerminalProfileStore(file: File) {
         val parsed = runCatching {
             json.decodeFromString(TerminalProfileSettings.serializer(), text)
         }.getOrNull()
+        if (parsed != null && parsed.validate() == null) {
+            // 旧版本只登记过 ubuntu。Alpine 是后来做成内置的（随 APK 打包、
+            // 首次进终端解包到 installed-rootfs/alpine），如果不在这里补进去，
+            // 用户界面上永远看不到它，也就无法切换默认终端。
+            val synced = reconcile(parsed, file.parentFile ?: return parsed)
+            if (synced.revision != parsed.revision) {
+                runCatching { save(synced) }
+            }
+            return synced
+        }
         if (parsed == null || parsed.validate() != null) {
             // 保留原始内容，便于事后人工修复；不静默覆盖用户数据。
             runCatching {
@@ -70,23 +80,114 @@ class TerminalProfileStore(file: File) {
      * 所以启用 profile 系统**不会改变现有用户的任何体验**。
      */
     fun defaultSettings(filesDir: File): TerminalProfileSettings {
-        val legacyRootfs = File(filesDir, "usr/var/lib/proot-distro/installed-rootfs/ubuntu")
-        val installed = File(legacyRootfs, ".operit_installed_ok").isFile ||
-            File(legacyRootfs, "etc/issue.net").isFile
+        val known = knownRootfs(filesDir)
+        // 内置的 Alpine 放第一位；它已解开时直接作为默认，
+        // 因为这是「开箱即用」的那个环境，不该让用户先去下 Ubuntu。
+        val preferred = known.firstOrNull { it.id == AlpineRuntime.PROFILE_ID && it.installed }
+            ?: known.firstOrNull { it.installed }
+            ?: known.first()
         return TerminalProfileSettings(
             schemaVersion = TerminalProfileSettings.CURRENT_SCHEMA_VERSION,
             revision = 1,
-            defaultProfileId = LEGACY_PROFILE_ID,
-            profiles = listOf(
+            defaultProfileId = preferred.id,
+            profiles = known.mapIndexed { index, entry ->
                 TerminalProfile(
-                    id = LEGACY_PROFILE_ID,
-                    name = "Ubuntu",
-                    distributionId = TerminalDistributions.UBUNTU_24_04.id,
-                    rootfsPath = legacyRootfs.absolutePath,
-                    installed = installed,
-                    createdAtMillis = 0L,
+                    id = entry.id,
+                    name = entry.name,
+                    distributionId = entry.distributionId,
+                    rootfsPath = entry.rootfs.absolutePath,
+                    installed = entry.installed,
+                    // 默认实例固定 0，其余按顺序给一个稳定值，
+                    // 避免每次重建都因毫秒数不同而打乱列表顺序。
+                    createdAtMillis = if (entry.id == preferred.id) 0L else (index + 1).toLong(),
                 )
-            ),
+            },
+        )
+    }
+
+    /** rootfs 的静态描述，供 [knownRootfs] 构造结果。 */
+    private data class KnownRootfs(
+        val id: String,
+        val name: String,
+        val installed: Boolean,
+        val distributionId: String?,
+        val rootfs: File,
+    )
+
+    /**
+     * 磁盘上所有已知的 rootfs，Alpine 排第一。
+     *
+     * 「是否已安装」的判据刻意用文件存在性而不是 `AlpineRuntime.isInstalled`：
+     * 后者走 JNI（`NativeTerminal.isRootfsInstalled`），在单元测试与
+     * 无 native 库的环境里会抛 UnsatisfiedLinkError。这里只需要「有没有解包」，
+     * `.operit_installed_ok` / `etc` 目录足以判断，且与
+     * `TerminalProfileStoreTest` 的既有期望一致。
+     */
+    private fun knownRootfs(filesDir: File): List<KnownRootfs> {
+        val base = File(filesDir, "usr/var/lib/proot-distro/installed-rootfs")
+        fun installedOf(dir: File): Boolean =
+            File(dir, ".operit_installed_ok").isFile ||
+                File(dir, "etc/issue.net").isFile ||
+                File(dir, "etc/alpine-release").isFile
+
+        val alpine = File(base, AlpineRuntime.PROFILE_ID)
+        val list = mutableListOf(
+            KnownRootfs(
+                id = AlpineRuntime.PROFILE_ID,
+                name = AlpineRuntime.DISPLAY_NAME,
+                installed = installedOf(alpine),
+                // Alpine 不在 TerminalDistributions 里（那是「可下载发行版」清单），
+                // distributionId 用 id 本身表示「内置托管运行时」。
+                distributionId = AlpineRuntime.PROFILE_ID,
+                rootfs = alpine,
+            )
+        )
+        TerminalDistributions.all.forEach { distribution ->
+            val dir = File(base, distribution.rootfsDirectoryName)
+            list += KnownRootfs(
+                id = distribution.rootfsDirectoryName,
+                name = distribution.name,
+                installed = installedOf(dir),
+                distributionId = distribution.id,
+                rootfs = dir,
+            )
+        }
+        return list
+    }
+
+    /**
+     * 把「磁盘上已安装、但注册表里没有」的 rootfs 补进注册表。
+     *
+     * 纯函数：不改磁盘，只返回新的 [TerminalProfileSettings]。
+     * 无需增补时原样返回（`revision` 不变，调用方据此决定是否落盘）。
+     * 已存在的条目一概不动，用户改过的名字与创建时间都保留。
+     */
+    fun reconcile(settings: TerminalProfileSettings, filesDir: File): TerminalProfileSettings {
+        val exists = settings.profiles.map { it.id }.toSet()
+        val added = knownRootfs(filesDir)
+            .filter { it.installed && it.id !in exists }
+            .map { entry ->
+                TerminalProfile(
+                    id = entry.id,
+                    name = entry.name,
+                    distributionId = entry.distributionId,
+                    rootfsPath = entry.rootfs.absolutePath,
+                    installed = entry.installed,
+                    createdAtMillis = System.currentTimeMillis(),
+                )
+            }
+        if (added.isEmpty()) return settings
+        // 默认仍然有效就不抢；默认失效（条目已被删）时优先落到 Alpine。
+        val defaultStillValid = settings.profiles.any { it.id == settings.defaultProfileId }
+        val newDefault = if (defaultStillValid) {
+            settings.defaultProfileId
+        } else {
+            added.firstOrNull { it.id == AlpineRuntime.PROFILE_ID }?.id ?: added.first().id
+        }
+        return settings.copy(
+            revision = settings.revision + 1,
+            defaultProfileId = newDefault,
+            profiles = settings.profiles + added,
         )
     }
 
