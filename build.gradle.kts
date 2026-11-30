@@ -21,13 +21,6 @@ android {
         }
     }
 
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/jni/CMakeLists.txt")
-            version = "3.22.1"
-        }
-    }
-
     sourceSets {
         getByName("main") {
             jniLibs.srcDirs("src/main/jniLibs")
@@ -48,6 +41,13 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     testOptions { unitTests.isReturnDefaultValues = true }
+
+    androidResources {
+        // 内置 Alpine rootfs 已是 gzip 流，AAPT 再压一遍纯属浪费首次启动的解压时间，
+        // 而且压缩后的 asset 无法用 AssetManager.open() 做流式读取交给 tar 解析。
+        // `.bin` 后缀与 Operit2 的 `rootfs.tar.gz.bin` 一致。
+        noCompress += "bin"
+    }
 
     buildFeatures {
         aidl = true

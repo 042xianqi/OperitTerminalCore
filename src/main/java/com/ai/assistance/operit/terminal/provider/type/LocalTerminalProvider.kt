@@ -6,8 +6,21 @@ import android.system.OsConstants
 import android.util.Log
 import com.ai.assistance.operit.terminal.Pty
 import com.ai.assistance.operit.terminal.TerminalSession
+import com.ai.assistance.operit.terminal.TerminalManager
+import com.ai.assistance.operit.terminal.data.GuestRootfsPrep
+import com.ai.assistance.operit.terminal.data.PackageManagerType
+import com.ai.assistance.operit.terminal.data.PackageSourceSpec
+import com.ai.assistance.operit.terminal.data.ProotCommand
+import com.ai.assistance.operit.terminal.data.ProotSpec
+import com.ai.assistance.operit.terminal.data.TerminalRuntime
 import com.ai.assistance.operit.terminal.provider.filesystem.FileSystemProvider
 import com.ai.assistance.operit.terminal.provider.filesystem.LocalFileSystemProvider
+import com.ai.assistance.operit.terminal.provider.filesystem.PRootBindMount
+import com.ai.assistance.operit.terminal.provider.filesystem.PRootMountMapping
+import com.ai.assistance.operit.terminal.runtime.NativeTerminal
+import com.ai.assistance.operit.terminal.utils.AlpineRuntime
+import com.ai.assistance.operit.terminal.utils.SourceManager
+import com.ai.assistance.operit.terminal.utils.TerminalProfileStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -41,6 +54,8 @@ class LocalTerminalProvider(
         val writer: java.io.BufferedWriter,
         val outputChannel: Channel<String>,
         val readJob: kotlinx.coroutines.Job,
+        /** rootfs 内的目标 shell（Alpine 为 `/bin/sh`），命令包络用它而不是写死 bash。 */
+        val shellCommand: String,
         val mutex: Mutex = Mutex()
     )
 
@@ -48,6 +63,9 @@ class LocalTerminalProvider(
     private val usrDir: File = File(filesDir, "usr")
     private val binDir: File = File(usrDir, "bin")
     private val nativeLibDir: String = context.applicationInfo.nativeLibraryDir
+
+    private val sourceManager = SourceManager(context)
+    private val prefs = context.getSharedPreferences("terminal_settings", Context.MODE_PRIVATE)
 
     private val activeSessions = ConcurrentHashMap<String, TerminalSession>()
     private val hiddenExecShells = ConcurrentHashMap<String, HiddenExecShell>()
@@ -91,17 +109,23 @@ class LocalTerminalProvider(
     private suspend fun startLocalSession(sessionId: String, automation: Boolean): Result<Pair<TerminalSession, Pty>> {
         return withContext(Dispatchers.IO) {
             try {
-                val command = buildVisibleSessionCommand()
-                // 本地自动化会话关闭分页与 Git 交互提示，人工终端维持原有环境。
-                val automationEnvironment = if (automation) mapOf(
-                    "OPERIT_AUTOMATION" to "1", "PAGER" to "cat", "GIT_PAGER" to "cat", "GIT_TERMINAL_PROMPT" to "0",
-                ) else emptyMap()
-                val env = buildEnvironment() + automationEnvironment
-
-                Log.d(TAG, "Starting local terminal session with command: ${command.joinToString(" ")}")
-                Log.d(TAG, "Environment: $env")
-
-                val pty = Pty.start(command, env, filesDir)
+                val mode = if (automation) LaunchMode.AUTOMATION_VISIBLE else LaunchMode.VISIBLE
+                val pty =
+                    if (prefs.getBoolean("chroot_enabled", false)) {
+                        // chroot 模式需要宿主 root（su + mount），proot argv 表达不了；
+                        // 保留旧的脚本路径，且脚本里已不再改写 /etc/profile、不再跑探针。
+                        logTerminalInit("chroot_enabled=1: using the legacy shell launcher")
+                        Pty.start(
+                            arrayOf(File(binDir, "bash").absolutePath, "-c", "source \$HOME/common.sh && start_shell"),
+                            buildEnvironment(),
+                            filesDir,
+                        )
+                    } else {
+                        // 直接执行 proot（不经 shell）：argv/环境唯一来源是 liboperit_terminal.so。
+                        val launch = buildProotCommand(mode)
+                        Log.d(TAG, "Starting local terminal session with proot argv: ${launch.describeArgv()}")
+                        Pty.start(launch.argv.toTypedArray(), launch.environment, launch.workingDirectory)
+                    }
 
                 val session = TerminalSession(
                     process = pty.process,
@@ -148,7 +172,7 @@ class LocalTerminalProvider(
                 shell.mutex.withLock {
                     val token = UUID.randomUUID().toString()
                     Log.d(TAG, "Hidden exec command started: key=$executorKey token=$token timeoutMs=$timeoutMs command=${command.lineSequence().firstOrNull().orEmpty().take(200)}")
-                    val wrappedCommand = buildHiddenExecEnvelope(command, token)
+                    val wrappedCommand = buildHiddenExecEnvelope(shell.shellCommand, command, token)
                     withContext(Dispatchers.IO) {
                         shell.writer.write(wrappedCommand)
                         shell.writer.flush()
@@ -215,12 +239,18 @@ class LocalTerminalProvider(
     }
 
     private suspend fun createHiddenExecShell(executorKey: String): HiddenExecShell {
+        val spec = resolveSessionSpec()
+        val launch = buildProotCommand(spec, LaunchMode.HIDDEN_EXEC)
         val process =
             withContext(Dispatchers.IO) {
-                buildProcessBuilder(
-                    command = buildHiddenExecStartupCommand(),
-                    redirectErrorStream = true
-                ).start()
+                val builder = ProcessBuilder(*launch.argv.toTypedArray())
+                builder.directory(launch.workingDirectory)
+                builder.redirectErrorStream(true)
+                builder.environment().apply {
+                    clear()
+                    putAll(launch.environment)
+                }
+                builder.start()
             }
         val outputChannel = Channel<String>(Channel.UNLIMITED)
         val readJob =
@@ -252,7 +282,8 @@ class LocalTerminalProvider(
                 process = process,
                 writer = process.outputStream.bufferedWriter(Charsets.UTF_8),
                 outputChannel = outputChannel,
-                readJob = readJob
+                readJob = readJob,
+                shellCommand = hiddenExecShellCommand(spec)
             )
 
         val readyResult = awaitHiddenExecReady(shell)
@@ -541,19 +572,291 @@ class LocalTerminalProvider(
         }.getOrNull()
     }
 
-    private fun buildVisibleSessionCommand(): Array<String> {
-        val bash = File(binDir, "bash").absolutePath
-        val startScript = "source \$HOME/common.sh && start_shell"
-        return arrayOf(bash, "-c", startScript)
+    /**
+     * 一次本地会话的发行版信息。
+     *
+     * 数据来源与 `TerminalManager.generateStartScript()` 相同（注册表 → 默认实例 →
+     * `TerminalRuntime.forDistribution`），但这里只在**宿主侧**使用：
+     * 不再把 rootfs、shell 路径写进 shell 脚本让 shell 自己再拼一遍 proot 参数。
+     */
+    private data class LocalSessionSpec(
+        val rootfs: File,
+        val runtime: TerminalRuntime,
+        val sessionInit: String,
+    ) {
+        val isAlpine: Boolean get() = runtime.packageSource == PackageSourceSpec.AlpineRepositories
     }
 
-    private fun buildHiddenExecStartupCommand(): Array<String> {
-        val bash = File(binDir, "bash").absolutePath
-        val startScript = "source \$HOME/common.sh && login_ubuntu '/bin/bash --noprofile --norc'"
-        return arrayOf(bash, "-c", startScript)
+    private enum class LaunchMode(val automation: Boolean) {
+        /** 用户可见的交互终端。 */
+        VISIBLE(false),
+        /** 工具调用的自动化终端（可见，但关闭分页与交互提示）。 */
+        AUTOMATION_VISIBLE(true),
+        /** 后台隐藏执行 shell（不可见，网络/命令复用）。 */
+        HIDDEN_EXEC(true),
     }
 
-    private fun buildHiddenExecEnvelope(command: String, token: String): String {
+    private fun resolveSessionSpec(): LocalSessionSpec {
+        val settings = runCatching { TerminalProfileStore(context).load() }.getOrNull()
+        val profile = settings?.defaultProfile() ?: settings?.profiles?.firstOrNull()
+        val rootfs =
+            profile?.rootfsPath?.let { File(it) }
+                ?: File(filesDir, "usr/var/lib/proot-distro/installed-rootfs/${AlpineRuntime.PROFILE_ID}")
+        val runtime = TerminalRuntime.forDistribution(profile?.distributionId)
+        val initialization = runCatching { TerminalManager.localSessionInitFor(context) }
+            .onFailure { Log.w(TAG, "Cannot build the local session init script", it) }
+            .getOrDefault(":")
+        return LocalSessionSpec(rootfs = rootfs, runtime = runtime, sessionInit = initialization)
+    }
+
+    /**
+     * 拼出一次 proot 启动。
+     *
+     * 探针与真正启动曾各自维护一份 argv（shell 里 `run_proot_probe` 与 `exec_proot_binary`），
+     * 现在只有 Rust 侧一份实现；可见终端与隐藏执行共用同一份 proot 前缀，只有 guest 命令不同。
+     */
+    private fun buildProotCommand(mode: LaunchMode): ProotCommand =
+        buildProotCommand(resolveSessionSpec(), mode)
+
+    private fun buildProotCommand(spec: LocalSessionSpec, mode: LaunchMode): ProotCommand {
+        runLegacyRootfsInstallIfNeeded(spec)
+        val promptEnv = prepareGuestRootfs(spec)
+        val command =
+            NativeTerminal.build(
+                ProotSpec(
+                    proot = File(binDir, "proot"),
+                    loader = File(binDir, "loader"),
+                    tmpDir = File(filesDir, "tmp").apply { mkdirs() },
+                    rootfs = spec.rootfs,
+                    processWorkingDirectory = filesDir,
+                    binds = buildBinds(),
+                    guestCommand = buildGuestCommand(spec, mode),
+                    guestEnvironment = buildGuestEnvironment(spec, mode, promptEnv),
+                )
+            )
+        logTerminalInit(
+            "proot launch (${mode.name}) runtime=${NativeTerminal.version} " +
+                "distro=${spec.runtime.label} rootfs=${spec.rootfs.absolutePath}\n" +
+                command.logLines()
+        )
+        return command
+    }
+
+    private fun buildBinds(): List<PRootBindMount> {
+        val tmpDir = File(filesDir, "tmp")
+        val binds =
+            PRootMountMapping.buildRuntimeBindMounts(
+                homeDir = filesDir.absolutePath,
+                appDataDir = context.applicationInfo.dataDir,
+                packageName = context.packageName,
+                chrootEnabled = false,
+            ).toMutableList()
+        binds += PRootBindMount(tmpDir.absolutePath)
+        if (prefs.getBoolean("shared_tmp_enabled", true)) {
+            binds += PRootBindMount(tmpDir.absolutePath, "/dev/shm")
+        }
+        return binds
+    }
+
+    /**
+     * guest 命令：先用一条 `-c` 完成初始化并打印宿主等待的两个标记，再 `exec` 交互 shell。
+     *
+     * 与 Operit2 一致的地方：proot 后面直接跟 rootfs 内的 shell（`--login -i` / `-i`），
+     * 没有任何「source common.sh」的中间层。
+     * 不同处：Kong 的 `OutputProcessor` 以 `LOGIN_SUCCESSFUL` + `TERMINAL_READY` 判定就绪、
+     * 以 OSC 777 获取 cwd，所以标记仍由这条 `-c` 输出。
+     * 初始化脚本失败**不再**杀掉会话（原来是 `|| exit $?`，Alpine 没有 bash 时必死）。
+     */
+    private fun buildGuestCommand(spec: LocalSessionSpec, mode: LaunchMode): List<String> {
+        val shell = spec.runtime.shellPath
+        val shellArgs =
+            when {
+                mode == LaunchMode.HIDDEN_EXEC ->
+                    if (spec.isAlpine) emptyList() else listOf("--noprofile", "--norc")
+                spec.isAlpine -> listOf("-i")
+                else -> listOf("--login", "-i")
+            }
+        val bootstrap =
+            buildString {
+                append("if [ -n \"\$OPERIT_LOCAL_SESSION_INIT\" ]; then ")
+                append("eval \"\$OPERIT_LOCAL_SESSION_INIT\" >/dev/null 2>&1 || ")
+                append("echo 'operit: local session init failed; continuing' >&2; fi\n")
+                append("echo LOGIN_SUCCESSFUL\n")
+                append("echo TERMINAL_READY\n")
+                append("umask 0002\n")
+                append("exec ").append(shell)
+                shellArgs.forEach { append(' ').append(it) }
+                append('\n')
+            }
+        return listOf(shell, "-c", bootstrap)
+    }
+
+    /**
+     * guest 环境变量。
+     *
+     * 提示符相关（`ENV` / `PROMPT_COMMAND` / `PS1`）不再硬编码：由 native 的
+     * `prompt.rs` 针对发行版决定并随 rootfs 准备结果返回。这里只补宿主自己的变量。
+     */
+    private fun buildGuestEnvironment(
+        spec: LocalSessionSpec,
+        mode: LaunchMode,
+        promptEnv: Map<String, String>,
+    ): Map<String, String> {
+        val environment = LinkedHashMap<String, String>()
+        environment["TMPDIR"] = File(filesDir, "tmp").absolutePath
+        environment["OPERIT_LOCAL_SESSION_INIT"] = spec.sessionInit
+        environment.putAll(promptEnv)
+        if (mode.automation) {
+            environment["OPERIT_AUTOMATION"] = "1"
+            environment["PAGER"] = "cat"
+            environment["GIT_PAGER"] = "cat"
+            environment["GIT_TERMINAL_PROMPT"] = "0"
+        }
+        return environment
+    }
+
+    /**
+     * 可下载发行版（Ubuntu 等）的 rootfs 解压仍然由 `common.sh` 的 `install_ubuntu` 完成：
+     * 归档是 tar.xz，Kotlin 侧的 Alpine 安装器只认自有格式。
+     *
+     * 只在「非 Alpine 且 rootfs 尚未就绪」时执行一次，而且这条命令里**没有 proot**
+     * ——它只是宿主侧的 tar 解压/落盘，不参与终端启动。
+     */
+    private fun runLegacyRootfsInstallIfNeeded(spec: LocalSessionSpec) {
+        if (spec.isAlpine || spec.rootfs.isDirectory) return
+        val commonSh = File(filesDir, "common.sh")
+        if (!commonSh.isFile) {
+            logTerminalInit("legacy rootfs install skipped: ${commonSh.absolutePath} is missing")
+            return
+        }
+        val bash = File(binDir, "bash")
+        if (!bash.isFile) {
+            logTerminalInit("legacy rootfs install skipped: ${bash.absolutePath} is missing")
+            return
+        }
+        logTerminalInit("installing rootfs for distro=${spec.runtime.label} into ${spec.rootfs.absolutePath}")
+        val output =
+            runCatching {
+                val builder = ProcessBuilder(bash.absolutePath, "-c", "source \$HOME/common.sh && install_ubuntu")
+                builder.directory(filesDir)
+                builder.redirectErrorStream(true)
+                builder.environment().apply {
+                    clear()
+                    putAll(buildEnvironment())
+                }
+                val process = builder.start()
+                val text = process.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val finished = process.waitFor(10, java.util.concurrent.TimeUnit.MINUTES)
+                if (!finished) process.destroyForcibly()
+                "exit=${if (finished) process.exitValue() else "<timeout>"}\n$text"
+            }
+        output
+            .onFailure { logTerminalInit("legacy rootfs install failed: $it\n${it.stackTraceToString()}") }
+            .onSuccess { logTerminalInit("legacy rootfs install output:\n${it.takeLast(4000)}") }
+    }
+
+    /**
+     * 宿主侧准备 rootfs：目录、包源、提示符文件、Android gid、旧 profile 修复。
+     *
+     * 实现全部在 Rust（`guest.rs` / `repair.rs` / `prompt.rs`），这里只转发并记录动作。
+     * 返回值是该发行版需要的提示符环境变量（alpine → `ENV`，其它 → `PROMPT_COMMAND`/`PS1`），
+     * 由 native 决定，Kotlin 不再硬编码。
+     */
+    private fun prepareGuestRootfs(spec: LocalSessionSpec): Map<String, String> {
+        if (!spec.rootfs.isDirectory) {
+            logTerminalInit("rootfs missing for prep: ${spec.rootfs.absolutePath}")
+            return emptyMap()
+        }
+        // 结构判据保留（不看 exec 位）：真正能不能进由 proot 实跑决定，失败时输出进 terminal-init.log。
+        if (spec.isAlpine && !AlpineRuntime.isInstalled(spec.rootfs)) {
+            logTerminalInit(
+                "Alpine rootfs structure incomplete at ${spec.rootfs.absolutePath} " +
+                    "(need bin/busybox, bin/sh, etc/); proot will report the real error"
+            )
+        }
+        val binds = buildBinds()
+        return runCatching {
+            val prepared =
+                GuestRootfsPrep.prepare(
+                    rootfs = spec.rootfs,
+                    directories = guestDirectories(binds),
+                    files = guestFiles(spec),
+                    groupIds = androidGroupIds(),
+                    distro = if (spec.isAlpine) "alpine" else "debian",
+                    repairLegacy = true,
+                )
+            if (prepared.actions.isNotEmpty()) logTerminalInit("guest rootfs prep: " + prepared.actions.joinToString("; "))
+            prepared.environment
+        }.onFailure { logTerminalInit("guest rootfs prep failed: $it\n${it.stackTraceToString()}") }
+            .getOrDefault(emptyMap())
+    }
+
+    private fun guestDirectories(binds: List<PRootBindMount>): List<String> {
+        val directories =
+            mutableSetOf("root", "tmp", "proc", "sys", "dev/pts", "storage", "sdcard", "data/local/tmp", "data/data")
+        binds.forEach { mount ->
+            val source = File(mount.sourcePath)
+            if (mount.targetPath.isNotEmpty() && source.isDirectory) directories += mount.targetPath
+        }
+        return directories.toList()
+    }
+
+    private fun guestFiles(spec: LocalSessionSpec): List<GuestRootfsPrep.GuestFile> {
+        val writes = mutableListOf<GuestRootfsPrep.GuestFile>()
+        val aptSource = sourceManager.getSelectedSource(PackageManagerType.APT)
+        val pipSource = sourceManager.getSelectedSource(PackageManagerType.PIP)
+        val npmSource = sourceManager.getSelectedSource(PackageManagerType.NPM)
+        val aptComment = "# From Operit Settings - ${aptSource.name}"
+
+        if (spec.isAlpine) {
+            writes +=
+                GuestRootfsPrep.GuestFile(
+                    "etc/apk/repositories",
+                    PackageSourceSpec.AlpineRepositories.render(aptSource.url, "latest-stable", aptComment),
+                )
+            // /etc/operit/prompt.sh 由 native（prompt.rs）写出，Kotlin 不再生成。
+        } else if (spec.runtime.aptSuite.isNotEmpty()) {
+            // suite 来自发行版（noble / trixie）；写错 suite 会让 apt update 全 404。
+            writes +=
+                GuestRootfsPrep.GuestFile(
+                    "etc/apt/sources.list",
+                    PackageSourceSpec.AptSourcesList.render(aptSource.url, spec.runtime.aptSuite, aptComment),
+                )
+        }
+        writes += GuestRootfsPrep.GuestFile("root/.config/pip/pip.conf", "[global]\nindex-url = ${pipSource.url}\n")
+        writes += GuestRootfsPrep.GuestFile("root/.config/uv/uv.toml", "index-url = \"${pipSource.url}\"\n")
+        writes += GuestRootfsPrep.GuestFile("root/.npmrc", "registry=${npmSource.url}\n")
+        return writes
+    }
+
+    /** `/proc/self/status` 的 `Groups:` 行就是 Android 给本进程的补充组，等价于旧脚本的 `id -G`。 */
+    private fun androidGroupIds(): List<Int> =
+        runCatching {
+            File("/proc/self/status").readLines()
+                .firstOrNull { it.startsWith("Groups:") }
+                ?.removePrefix("Groups:")
+                ?.trim()
+                ?.split(' ')
+                ?.mapNotNull { it.toIntOrNull() }
+                ?: emptyList()
+        }.getOrDefault(emptyList())
+
+    /** 隐藏执行脚本里的目标 shell：Alpine 只有 ash，调用 bash 会直接失败。 */
+    private fun hiddenExecShellCommand(spec: LocalSessionSpec): String =
+        if (spec.isAlpine) spec.runtime.shellPath else "${spec.runtime.shellPath} --noprofile --norc"
+
+    private fun logTerminalInit(message: String) {
+        Log.d(TAG, message)
+        runCatching {
+            val logsDir = File(filesDir, "logs").apply { mkdirs() }
+            val stamp =
+                java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+                    .format(java.util.Date())
+            File(logsDir, "terminal-init.log").appendText("$stamp [$TAG] $message\n", Charsets.UTF_8)
+        }.onFailure { Log.w(TAG, "Cannot append terminal-init.log", it) }
+    }
+
+    private fun buildHiddenExecEnvelope(shellCommand: String, command: String, token: String): String {
         val normalizedCommand = command.replace("\r\n", "\n").replace("\r", "\n")
         val tokenSuffix = token.replace("-", "")
         val heredocMarker = "__OPERIT_HIDDEN_CMD_${tokenSuffix}__"
@@ -566,7 +869,7 @@ class LocalTerminalProvider(
                 append('\n')
             }
             append("$heredocMarker\n")
-            append("setsid /bin/bash --noprofile --norc \"\$__operit_hidden_script\" </dev/null &\n")
+            append("setsid $shellCommand \"\$__operit_hidden_script\" </dev/null &\n")
             append("__operit_hidden_pid=\$!\n")
             append("printf '%s:%s\\n' '$PID_MARKER_PREFIX$token' \"\$__operit_hidden_pid\"\n")
             append("wait \"\$__operit_hidden_pid\"\n")
@@ -590,19 +893,12 @@ class LocalTerminalProvider(
             }
     }
 
-    private fun buildProcessBuilder(
-        command: Array<String>,
-        redirectErrorStream: Boolean
-    ): ProcessBuilder {
-        val processBuilder = ProcessBuilder(*command)
-        processBuilder.directory(filesDir)
-        processBuilder.redirectErrorStream(redirectErrorStream)
-        val environment = processBuilder.environment()
-        environment.clear()
-        environment.putAll(buildEnvironment())
-        return processBuilder
-    }
-
+    /**
+     * 宿主侧环境快照（`TerminalProvider.getEnvironment()`）。
+     *
+     * proot 自己的启动环境由 `ProotCommand` 生成并显式传给 `execve`，
+     * 不依赖这张表；这里保留给查询方，并显式保证 `PROOT_NO_SECCOMP` 不被带出。
+     */
     private fun buildEnvironment(): Map<String, String> {
         val env = mutableMapOf<String, String>()
         env["PATH"] = "${binDir.absolutePath}:${System.getenv("PATH")}"
@@ -615,6 +911,7 @@ class LocalTerminalProvider(
         env["PROOT_TMP_DIR"] = File(filesDir, "tmp").absolutePath
         env["TERM"] = "xterm-256color"
         env["LANG"] = "en_US.UTF-8"
+        env.remove(ProotCommand.PROOT_NO_SECCOMP)
         return env
     }
 }

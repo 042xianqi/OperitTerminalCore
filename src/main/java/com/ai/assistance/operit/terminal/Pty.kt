@@ -64,9 +64,9 @@ open class Pty(
 
         init {
             try {
-                System.loadLibrary("pty")
+                System.loadLibrary("operit_terminal")
             } catch (e: UnsatisfiedLinkError) {
-                Log.e(TAG, "Failed to load libpty.so", e)
+                Log.e(TAG, "Failed to load liboperit_terminal.so", e)
                 // Handle error appropriately, maybe disable PTY functionality
             }
         }
