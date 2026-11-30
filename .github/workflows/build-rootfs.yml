@@ -65,17 +65,32 @@ jobs:
         run: |
           set -euo pipefail
           ls -lh out/
-          tar -tzf out/rootfs.tar.gz.bin | head -20
+          # 注意：不要写成 `tar -tzf ... | head -20`。
+          # head 读够就退出，tar 收到 SIGPIPE 后返回非零，
+          # 在 `set -euo pipefail` 下整步失败（实际 rootfs 是好的）。
+          tar -tzf out/rootfs.tar.gz.bin > /tmp/entries.txt
+          echo "条目数 = $(wc -l < /tmp/entries.txt)"
+          sed -n '1,10p' /tmp/entries.txt
+
           echo "--- 关键组件 ---"
-          for b in bin/bash usr/bin/node usr/bin/python3 usr/local/bin/uv; do
-            if tar -tzf out/rootfs.tar.gz.bin "./$b" >/dev/null 2>&1; then
-              echo "  OK  $b"
+          MISSING=0
+          for b in bin/bash bin/sh usr/bin/node usr/bin/npm usr/bin/python3 usr/local/bin/uv; do
+            if grep -qx "./$b" /tmp/entries.txt; then
+              echo "  OK   $b"
             else
               echo "  MISS $b"
+              MISSING=$((MISSING + 1))
             fi
           done
+          if [ "$MISSING" -gt 0 ]; then
+            echo "缺少 $MISSING 个关键组件" >&2
+            exit 1
+          fi
+
           echo "--- 版本 ---"
           tar -xzf out/rootfs.tar.gz.bin -O ./etc/alpine-release
+          echo "--- apk/world ---"
+          tar -xzf out/rootfs.tar.gz.bin -O ./etc/apk/world || true
 
       - name: Commit rootfs
         run: |
