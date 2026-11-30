@@ -99,6 +99,20 @@ data class TerminalProfileSettings(
     }
 
     /**
+     * 加入一个新实例。
+     *
+     * 纯函数；对应 Rust 侧 `TerminalProfiles.rs` 的 `add_profile`：
+     * - id 已存在时返回 null（不覆盖，避免悄悄改掉用户已有实例）
+     * - 新实例**不**自动成为默认，保持用户当前选择
+     * - `revision` + 1
+     */
+    fun withProfile(profile: TerminalProfile): TerminalProfileSettings? {
+        if (!profile.isValid()) return null
+        if (profiles.any { it.id == profile.id }) return null
+        return copy(revision = revision + 1, profiles = profiles + profile)
+    }
+
+    /**
      * 移除 [profileId]。
      *
      * 纯函数。约束与 `removeProfile` 的契约一致：
