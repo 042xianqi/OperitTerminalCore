@@ -74,7 +74,7 @@ jobs:
 
           echo "--- 关键组件 ---"
           MISSING=0
-          for b in bin/bash bin/sh usr/bin/node usr/bin/npm usr/bin/python3 usr/local/bin/uv; do
+          for b in bin/bash bin/sh usr/bin/node usr/bin/npm usr/bin/python3 usr/bin/uv; do
             if grep -qx "./$b" /tmp/entries.txt; then
               echo "  OK   $b"
             else
