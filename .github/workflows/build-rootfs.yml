@@ -1,0 +1,107 @@
+name: Build Alpine rootfs
+
+# 为什么需要这个 workflow：
+#   官方 alpine-minirootfs 是 3.8MB / 515 条目，只有 busybox。
+#   终端要开箱能用 node/npm/pnpm/python3/uv，必须 apk add（装完约 55MB）。
+#   而 GitHub Git Blobs API 对 base64 内容有硬上限（实测 40MB 可、48MB 就被
+#   422 "input was too large to process" 拒绝），55MB 的文件推不进去。
+#   所以改用 Actions：在 x86 runner 上用 qemu 跑 aarch64 chroot，
+#   产出的 rootfs 直接 `git push`（走 git 协议，不受 Blobs API 限制）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      alpine_version:
+        description: Alpine 版本（留空则用 latest-stable 的最新点版本）
+        required: false
+        default: 3.24.4
+        type: string
+  push:
+    branches: [master]
+    paths:
+      - ci/build_rootfs.sh
+      - .github/workflows/build-rootfs.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: alpine-rootfs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and commit Alpine rootfs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Install qemu-user-static
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user-static binfmt-support
+          # 注册 aarch64 binfmt，让内核能把 aarch64 ELF 交给 qemu
+          sudo systemctl restart systemd-binfmt 2>/dev/null || true
+          ls -l /proc/sys/fs/binfmt_misc/qemu-aarch64 || true
+
+      - name: Build rootfs
+        env:
+          ALPINE_VERSION: ${{ inputs.alpine_version || '3.24.4' }}
+          ALPINE_ARCH: aarch64
+          OUT: ${{ github.workspace }}/out/rootfs.tar.gz.bin
+          ROOTFS_DIR: /tmp/alpine-rootfs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          sudo -E bash ci/build_rootfs.sh
+
+      - name: Show result
+        run: |
+          set -euo pipefail
+          ls -lh out/
+          tar -tzf out/rootfs.tar.gz.bin | head -20
+          echo "--- 关键组件 ---"
+          for b in bin/bash usr/bin/node usr/bin/python3 usr/local/bin/uv; do
+            if tar -tzf out/rootfs.tar.gz.bin "./$b" >/dev/null 2>&1; then
+              echo "  OK  $b"
+            else
+              echo "  MISS $b"
+            fi
+          done
+          echo "--- 版本 ---"
+          tar -xzf out/rootfs.tar.gz.bin -O ./etc/alpine-release
+
+      - name: Commit rootfs
+        run: |
+          set -euo pipefail
+          # 必须与 AlpineRuntime.ASSET_PATH 一致：
+          #   AlpineRuntime.kt:29  const val ASSET_PATH = "alpine/arm64-v8a/rootfs.tar.gz.bin"
+          # 放到别的目录代码就找不到，装机后终端会一直停在"未安装"。
+          DEST=src/main/assets/alpine/arm64-v8a/rootfs.tar.gz.bin
+          mkdir -p "$(dirname "$DEST")"
+          cp out/rootfs.tar.gz.bin "$DEST"
+          cp out/rootfs.tar.gz.bin.sha256 "$DEST.sha256"
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f "$DEST" "$DEST.sha256"
+          if git diff --cached --quiet; then
+            echo "rootfs 无变化，跳过提交"
+            exit 0
+          fi
+          VER=$(tar -xzf out/rootfs.tar.gz.bin -O ./etc/alpine-release)
+          git commit -m "build(terminal): 内置 Alpine ${VER} aarch64 rootfs（含 node/npm/pnpm/python3/uv）"
+          git push
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpine-rootfs-aarch64
+          path: out/
+          retention-days: 7
