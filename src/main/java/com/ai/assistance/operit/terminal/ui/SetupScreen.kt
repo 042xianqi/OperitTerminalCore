@@ -43,6 +43,7 @@ import com.ai.assistance.operit.terminal.utils.TerminalProfileStore
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.ui.draw.clip
 
 enum class InstallStatus {
     CHECKING,
