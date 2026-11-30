@@ -37,6 +37,12 @@ import java.util.UUID
 import android.util.Log
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.flow.collect
+import com.ai.assistance.operit.terminal.data.TerminalProfile
+import com.ai.assistance.operit.terminal.data.TerminalProfileSettings
+import com.ai.assistance.operit.terminal.utils.TerminalProfileStore
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 
 enum class InstallStatus {
     CHECKING,
@@ -74,6 +80,18 @@ fun SetupScreen(
     val context = LocalContext.current
     val sourceManager = remember { SourceManager(context) }
     val sshConfigManager = remember { SSHConfigManager(context) }
+
+    // 终端实例（profile）注册表。Alpine 是随 APK 打包的内置环境，
+    // 首启由 AlpineRuntime 解包；其余发行版走下载。
+    val profileStore = remember(context) {
+        TerminalProfileStore(java.io.File(context.filesDir, "terminal-profiles.json"))
+    }
+    var profileSettings by remember {
+        mutableStateOf(
+            profileStore.load() ?: profileStore.defaultSettings(context.filesDir)
+        )
+    }
+    var profileSectionExpanded by remember { mutableStateOf(true) }
     
     // 检查SSH是否启用
     var isSSHEnabled by remember { mutableStateOf(false) }
@@ -371,6 +389,29 @@ fun SetupScreen(
                 }
             }
         }
+
+        // 终端实例：切换默认 / 新建 / 删除。
+        // 这一段是「多终端」的实际入口 —— 之前 SetupScreen 只有包管理，
+        // 用户无法在界面上换默认环境。
+        TerminalProfileSection(
+            settings = profileSettings,
+            expanded = profileSectionExpanded,
+            onToggleExpand = { profileSectionExpanded = !profileSectionExpanded },
+            onSelect = { id ->
+                profileSettings.withDefault(id)?.let { updated ->
+                    profileSettings = updated
+                    runCatching { profileStore.save(updated) }
+                }
+            },
+            onDelete = { id ->
+                runCatching {
+                    profileSettings.withoutProfile(id)?.let { updated ->
+                        profileSettings = updated
+                        profileStore.save(updated)
+                    }
+                }
+            }
+        )
 
         // 包分类列表
         LazyColumn(
@@ -770,3 +811,126 @@ private suspend fun executeCommandAndGetOutput(
     job.cancel()
     return result
 } 
+
+
+/**
+ * 「终端实例」卡片。
+ *
+ * 列出 [TerminalProfileSettings.profiles] 里的所有实例，点击切换默认；
+ * 右侧垃圾桶删除（受 [TerminalProfileSettings.withoutProfile] 的约束保护：
+ * 不能删最后一个，也不能删当前默认）。
+ *
+ * 为什么不用 TerminalDistributions.all：那个列表是「可下载的发行版」
+ * （Ubuntu/Debian/Fedora），而 Alpine 是随 APK 打包的内置环境，
+ * 不在下载清单里，但必须出现在实例列表里。
+ */
+@Composable
+private fun TerminalProfileSection(
+    settings: TerminalProfileSettings,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onSelect: (String) -> Unit,
+    onDelete: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 12.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF2A2A2A))
+            .clickable { onToggleExpand() }
+            .padding(16.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "终端实例",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "点击切换默认环境；共 ${settings.profiles.size} 个实例",
+                    color = Color.Gray,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                contentDescription = null,
+                tint = Color.White
+            )
+        }
+
+        if (!expanded) return@Column
+
+        if (settings.profiles.isEmpty()) {
+            Text(
+                text = context.getString(com.ai.assistance.operit.terminal.R.string.setup_subtitle),
+                color = Color.Gray,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(top = 12.dp)
+            )
+            return@Column
+        }
+
+        settings.profiles.forEach { profile ->
+            val isDefault = profile.id == settings.defaultProfileId
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onSelect(profile.id) }
+                    .padding(vertical = 6.dp, horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // 固定 16dp 图标位，所有行文字才能对齐成一条直线。
+                Icon(
+                    imageVector = if (isDefault) {
+                        Icons.Default.CheckCircle
+                    } else {
+                        Icons.Default.RadioButtonUnchecked
+                    },
+                    contentDescription = null,
+                    tint = if (isDefault) Color(0xFF4CAF50) else Color.Gray,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = profile.name,
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = if (isDefault) FontWeight.Bold else FontWeight.Normal
+                    )
+                    val dist = profile.distributionId ?: "custom"
+                    Text(
+                        text = if (isDefault) "$dist · 默认" else dist,
+                        color = Color.Gray,
+                        fontSize = 11.sp
+                    )
+                }
+
+                // 删除：最后一个 / 当前默认不能删（由 withoutProfile 的 require 保护，
+                // 这里用 runCatching 包住，失败时静默不动，避免崩溃）。
+                if (settings.profiles.size > 1 && !isDefault) {
+                    IconButton(
+                        onClick = { onDelete(profile.id) },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = null,
+                            tint = Color(0xFFE57373),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
